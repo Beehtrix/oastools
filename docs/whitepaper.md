@@ -194,7 +194,7 @@ The parser's types (`OAS2Document`, `OAS3Document`, `Schema`, `Operation` and th
 | `internal/serverurl` | Expanding a Server Object's URL with its variable defaults, and splitting it into scheme, host and path. |
 | `internal/uriref` | Reading a URI reference by the RFC 3986 grammar. |
 | `internal/pathutil` | Reading a local `$ref` as a JSON Pointer. |
-| `internal/yamlutil` | Reading YAML from outside the process, refusing a mapping that repeats a key before the YAML library's own costly check runs. |
+| `internal/yamlutil` | Reading YAML from outside the process, refusing a mapping that repeats a key before the YAML library's own costly check runs, and writing YAML with the indentation of a block stated where its text begins with a tab or a space. |
 
 ### 3.3 Package Chaining
 
@@ -349,7 +349,8 @@ for path, item := range doc.Paths {
 - **`DocumentAccessor`** (`result.AsAccessor()`) reads the fields OAS 2.0 and 3.x share without a type switch: `GetInfo`, `GetPaths`, `GetTags`, `GetSecurity`, `GetExternalDocs`, `GetSchemas`, `GetSecuritySchemes`, `GetParameters`, `GetResponses`, `GetVersion`, `GetVersionString` and `SchemaRefPrefix` (`#/definitions/` or `#/components/schemas/`). The maps it returns are the document's own.
 - **`DeepCopy()`** is generated for every parser type and keeps what a JSON round trip would lose: `Schema.Type` as a string or a list, boolean versus numeric `exclusiveMinimum`, every `Extra` key, and a map key written with no value. `ParseResult.Copy()` deep copies `Document`, `Data`, `Errors`, `Warnings` and `SourceMap`; the copy does not keep the source's key order.
 - **`Equals()`** on `OAS2Document`, `OAS3Document`, `Schema` and `ParseResult` compares structure, reading a number alike from YAML and from JSON (up to 2^53: a JSON parse rounds a larger integer in a value such as `default` or an extension, [#612](https://github.com/erraggy/oastools/issues/612)). `ParseResult.Equals` ignores load metadata (path, format, timing, errors); `DocumentEquals` ignores the version too.
-- **Key order.** With `WithPreserveOrder(true)`, `MarshalOrderedJSON()` and `MarshalOrderedYAML()` write keys in the source's order. Without it they fall back to standard marshaling.
+- **Key order.** With `WithPreserveOrder(true)`, `MarshalOrderedJSON()` and `MarshalOrderedYAML()` write keys in the source's order. Without it they fall back to standard marshaling. With it they write `ParseResult.Data`, not `Document`, so a field set in `Document` afterwards is not in the output, while a change made inside a map or a list that the two share (section 4.1) is.
+- **Writing a document as YAML.** `(&parser.ParseResult{Document: doc}).MarshalOrderedYAML()` writes any document as it stands, changed or not; it is what `MarshalOrderedYAML()` does on a result parsed without `WithPreserveOrder(true)`. Calling `yaml.Marshal(doc)` instead can write a string whose text begins with a space or a tab so that it is refused or read back as another string, with no error when it is written.
 
 The parse options, besides the inputs (`WithFilePath`, `WithBytes`, `WithReader`) and the limits above, are `WithResolveRefs`, `WithResolveHTTPRefs`, `WithBaseDir`, `WithHTTPClient`, `WithInsecureSkipVerify`, `WithUserAgent`, `WithSourceMap`, `WithPreserveOrder`, `WithSourceName`, `WithValidateStructure` and `WithLogger`. Parsing from bytes with a base directory:
 
@@ -904,13 +905,13 @@ The generator package writes Go source from an OAS 2.0 or 3.x document: a type f
 | `oauth2_<scheme>.go` | `-oauth2-flows` | A client per OAuth2 scheme for its flows, plus `GeneratePKCEChallenge() (*PKCEChallenge, error)`, `GetAuthorizationURLWithPKCE(state, pkce)`, `ExchangeCodeWithPKCE(ctx, code, codeVerifier)` and `RefreshToken` |
 | `credentials.go` | `-credential-mgmt` | `CredentialProvider`, `NewMemoryCredentialProvider()` (filled with `Set(name, value)`), `NewEnvCredentialProvider(prefix)`, `NewCredentialChain(...)`, `WithCredentialProvider(provider, credentialName)` |
 | `oidc_discovery.go` | `-oidc-discovery` | `NewOIDCDiscoveryClient(discoveryURL, ...)` and `GetConfiguration(ctx)` |
-| `security_enforce.go` | `-security-enforce` | `SecurityValidator`, which checks that the schemes an operation requires are configured |
+| `security_enforce.go` | `-security-enforce` | `SecurityValidator`, which checks that a scheme an operation lists is configured with the scopes it needs |
 | `server.go` | `-server` | `ServerInterface` with one method per operation, a request struct per operation, `UnimplementedServer` |
 | `server_router.go` | `-server-router` | `NewServerRouter` dispatching requests to a `ServerInterface` (`stdlib` or `chi`) |
 | `server_middleware.go`, `server_binder.go`, `server_responses.go`, `server_stubs.go` | `-server-middleware`, `-server-binder`, `-server-responses`, `-server-stubs` | Validation middleware, binding of a validated request into its request struct, a typed response per operation, and a stub server for tests |
 | `README.md` | `-client`, unless `-no-readme` | What was generated and how to use it |
 
-`{Name}` is the scheme's name in Go type case: a scheme named `headerKey` gives `WithHeaderKeyAPIKey`. The security, OAuth 2.0, credential and OpenID Connect files are generated only with `-client`. `-server-all` turns on the router (`stdlib`), middleware, binder, responses and stubs. Large APIs can be split across files by tag, by path prefix, or by line, type and operation counts (`WithSplitByTag`, `WithMaxLinesPerFile` and related options). The CLI requires `-o` for the output directory.
+`{Name}` is the scheme's name in Go type case: a scheme named `headerKey` gives `WithHeaderKeyAPIKey`. The security, OAuth 2.0, credential and OpenID Connect files are generated only with `-client`. `-server-all` turns on the router (`stdlib`), middleware, binder, responses and stubs. Large APIs can be split across files by tag, by path prefix, or into chunks of operations, when the document's lines, types or operations are over a limit (`WithSplitByTag`, `WithMaxLinesPerFile` and related options); whichever way they are split, every operation of a path under `paths` whose method the document's OAS version defines is generated or named in a warning. The CLI requires `-o` for the output directory.
 
 ### 11.2 Type Mapping
 
@@ -940,7 +941,7 @@ Optional fields are pointers unless `-no-pointers` is given; slices and maps are
 
 ### 11.4 Limits
 
-An OAS 3.2 custom method is not generated:
+Nothing is generated from the operations under `webhooks` or in an operation's `callbacks`, with no warning. An OAS 3.2 custom method is not generated either:
 
 ```yaml
 paths:
@@ -948,11 +949,11 @@ paths:
     query:                     # generated: client.QueryKey
       operationId: queryKey
     additionalOperations:
-      PURGE:                   # skipped
+      PURGE:                   # skipped with a warning
         operationId: purgeKey
 ```
 
-The fixed-field methods, `query` included, get client and server methods; an operation under `additionalOperations` gets neither, and no issue is reported.
+The fixed-field methods, `query` included, get client and server methods; an operation under `additionalOperations` gets neither, and a warning names it (`paths./cache/{key}.additionalOperations.PURGE`).
 
 ### 11.5 Example
 
